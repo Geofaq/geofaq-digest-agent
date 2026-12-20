@@ -1,6 +1,0 @@
-requests
-telethon
-supabase
-openai>=1.40.0
-psycopg2-binary
-python-dotenv
