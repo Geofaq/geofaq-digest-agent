@@ -11,7 +11,7 @@ load_dotenv()
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 DB_URL = os.getenv("SUPABASE_DB_URL")
-MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
+MODEL = os.getenv("OPENAI_MODEL") or "gpt-6-luna"
 
 if not OPENAI_API_KEY:
     raise RuntimeError("OPENAI_API_KEY is missing.")
@@ -19,6 +19,30 @@ if not DB_URL:
     raise RuntimeError("SUPABASE_DB_URL is missing.")
 
 client = OpenAI(api_key=OPENAI_API_KEY)
+
+
+def model_params(temperature: float) -> dict:
+    """
+    Старые модели GPT-4.x принимают temperature.
+    Новые (gpt-6-luna и др.) по умолчанию «рассуждают»; reasoning_effort="none"
+    даёт поведение ближе к старому, temperature не передаём.
+    """
+    if MODEL.startswith("gpt-4"):
+        return {"temperature": temperature}
+    return {"reasoning_effort": "none"}
+
+
+def db_connect():
+    try:
+        return psycopg2.connect(DB_URL, connect_timeout=20)
+    except psycopg2.OperationalError as e:
+        if "password authentication failed" in str(e):
+            raise RuntimeError(
+                "База Supabase не приняла пароль из секрета SUPABASE_DB_URL. "
+                "Скопируйте свежую строку подключения (Session pooler) в Supabase "
+                "и обновите секрет в Settings -> Secrets and variables -> Actions."
+            ) from e
+        raise
 
 FETCH_QUERY = """
 select id, source, url, text, published_at, metrics
@@ -32,7 +56,7 @@ limit 300;
 
 
 def fetch_items():
-    conn = psycopg2.connect(DB_URL)
+    conn = db_connect()
     cur = conn.cursor()
 
     cur.execute(FETCH_QUERY)
@@ -103,7 +127,7 @@ def repair_json(bad_text: str) -> dict:
             {"role": "system", "content": "Return ONLY valid JSON."},
             {"role": "user", "content": repair_prompt},
         ],
-        temperature=0.0,
+        **model_params(0.0),
     )
 
     fixed = clean_json(resp.choices[0].message.content)
@@ -119,7 +143,7 @@ def analyze_with_ai(items):
             {"role": "system", "content": "Return ONLY valid JSON. No markdown."},
             {"role": "user", "content": prompt},
         ],
-        temperature=0.2,
+        **model_params(0.2),
     )
 
     text = clean_json(resp.choices[0].message.content)
@@ -183,41 +207,50 @@ def render_markdown(result):
 
 def save_digest(result_json, digest_md, items_count):
     """
-    Таблица content_ai.digest_runs:
-      - kind NOT NULL, CHECK kind in ('daily','weekly')
-      - UNIQUE(kind)
-    Значит: одна строка на kind -> UPSERT по kind.
-    last_sent_at/created_at/id не трогаем вручную.
+    Таблица content_ai.digest_runs: kind in ('daily','weekly').
+    Уникального ограничения на kind в базе нет, поэтому ON CONFLICT (kind)
+    не работает. Обновляем последнюю строку 'daily', а если её нет, вставляем новую.
     """
-    conn = psycopg2.connect(DB_URL)
+    conn = db_connect()
     cur = conn.cursor()
 
-    query = """
-    insert into content_ai.digest_runs
-        (kind, run_date, items_count, model, result_json, digest_md)
-    values
-        (%s, %s, %s, %s, %s, %s)
-    on conflict (kind)
-    do update set
-        run_date     = excluded.run_date,
-        items_count  = excluded.items_count,
-        model        = excluded.model,
-        result_json  = excluded.result_json,
-        digest_md    = excluded.digest_md,
-        created_at   = now();
-    """
+    params = (
+        date.today(),
+        items_count,
+        MODEL,
+        json.dumps(result_json, ensure_ascii=False),
+        digest_md,
+    )
 
     cur.execute(
-        query,
-        (
-            "daily",
-            date.today(),
-            items_count,
-            MODEL,
-            json.dumps(result_json, ensure_ascii=False),
-            digest_md,
-        ),
+        """
+        update content_ai.digest_runs
+        set run_date    = %s,
+            items_count = %s,
+            model       = %s,
+            result_json = %s,
+            digest_md   = %s,
+            created_at  = now()
+        where id = (
+            select id from content_ai.digest_runs
+            where kind = 'daily'
+            order by created_at desc nulls last
+            limit 1
+        );
+        """,
+        params,
     )
+
+    if cur.rowcount == 0:
+        cur.execute(
+            """
+            insert into content_ai.digest_runs
+                (kind, run_date, items_count, model, result_json, digest_md)
+            values
+                ('daily', %s, %s, %s, %s, %s);
+            """,
+            params,
+        )
 
     conn.commit()
     cur.close()
